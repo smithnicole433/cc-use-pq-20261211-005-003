@@ -1,8 +1,13 @@
 import { chooser, el, labeled, listing } from '../elements.js';
 
 function capacityLine(row) {
-  return row.title + ' · 已占 ' + row.hours + 'h · 保留 ' + row.protectedHours
-    + 'h · 剩余 ' + row.remaining + 'h';
+  const hold = row.held ? ' · 待核定预留 ' + row.held + 'h' : '';
+  return row.title + ' · 已占 ' + row.committed + 'h · 保留 ' + row.protectedHours
+    + 'h · 剩余 ' + row.remaining + 'h' + hold;
+}
+
+function memberLabel(entry) {
+  return entry.batch ? entry.program + '/' + entry.batch : entry.program;
 }
 
 export async function render(context) {
@@ -27,7 +32,7 @@ export async function render(context) {
     const offerings = data.offerings.filter(row => row.term === term);
     groups.replaceChildren(el('h3', '班组'), offerings.length ? listing(offerings.map(row =>
       row.title + ' · ' + row.entrants + '/' + row.seats + ' 人 · ' + row.sections + ' 个班 · '
-      + row.entries.map(entry => entry.program + ' ' + entry.entrants + ' 人').join('、')))
+      + row.entries.map(entry => memberLabel(entry) + ' ' + entry.entrants + ' 人').join('、')))
       : el('p', '本学期无开课', 'muted'));
   }
 

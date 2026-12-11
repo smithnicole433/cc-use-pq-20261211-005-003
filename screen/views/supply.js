@@ -23,7 +23,8 @@ export async function render(context) {
       if (turn !== version || chosen !== selection || !context.active()) return;
       details.replaceChildren(el('h3', data.budget.title),
         data.offerings.length ? listing(data.offerings.map(group => group.title + ' · ' + group.sections
-          + ' 个班 · ' + group.hours + 'h · ' + group.entries.map(item => item.program + ' ' + item.entrants + ' 人').join('、')))
+          + ' 个班 · ' + group.hours + 'h · ' + group.entries.map(item =>
+            (item.batch ? item.program + '/' + item.batch : item.program) + ' ' + item.entrants + ' 人').join('、')))
           : el('p', '此资源暂无已生效的开课占用', 'muted'));
     } catch (error) {
       if (turn === version && chosen === selection && context.active()) {
@@ -45,12 +46,23 @@ export async function render(context) {
       for (const row of data.budgets) {
         const item = el('li');
         item.append(button(row.title, () => pool(row)),
-          el('span', ' · 已用 ' + row.committed + 'h · 保留 ' + row.reserved + 'h · 余量 ' + row.remaining + 'h'));
+          el('span', ' · 已用 ' + row.committed + 'h · 保留 ' + row.reserved + 'h · 余量 '
+            + row.remaining + 'h' + (row.held ? ' · 待核定预留 ' + row.held + 'h' : '')));
         budgets.append(item);
       }
+      if (data.pledges?.length) {
+        programs.prepend(el('h3', '待核定错峰保底'),
+          listing(data.pledges.map(item => item.program + '/' + item.cohort + ' · 保底 '
+            + item.minimum + ' 人 · 拟招上限 ' + item.maximum + ' 人')));
+      }
       programs.append(el('h3', '本学期生效方案'),
-        data.portfolio.length ? listing(data.portfolio.map(plan => plan.id + ' · 版本 ' + plan.edition
-          + ' · ' + plan.entrants + ' 人 · ' + plan.departments.join('、')))
+        data.portfolio.length ? listing(data.portfolio.flatMap(plan => (plan.cohorts
+          ? plan.cohorts.map(cohort => plan.id + '/' + cohort.id + ' · 版本 ' + plan.edition
+            + ' · ' + (cohort.status === 'pending'
+              ? '待核定 ' + cohort.minimum + '–' + cohort.maximum : '已定 ' + cohort.entrants)
+            + ' 人 · ' + cohort.departments.join('、'))
+          : [plan.id + ' · 版本 ' + plan.edition + ' · ' + plan.entrants + ' 人 · '
+            + plan.departments.join('、')])))
           : el('p', '本学期暂无生效方案', 'muted'));
       notice.textContent = '第 ' + data.term + ' 学期';
     } catch (error) {

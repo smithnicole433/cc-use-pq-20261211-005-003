@@ -1,9 +1,10 @@
 import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 import { buildCatalog } from '../curriculum/catalog.js';
-import { fields, identifier, label, lookup, number, select, conflict } from '../curriculum/input.js';
+import { fields, identifier, label, lookup, number, select, conflict, assertFact } from '../curriculum/input.js';
 import { degreeAudit, normalizeProgram } from '../curriculum/program.js';
-import { auditCandidate, relevantSignatures } from './audit.js';
+import { cohortSpec, cohortsOf, hasCohorts, planEntrants } from '../curriculum/batches.js';
+import { auditCandidate, relevantSignatures, supplyFingerprint } from './audit.js';
 import { compareEditions } from './compare.js';
 import { portfolioPool, portfolioTerm } from '../allocation/portfolio.js';
 
@@ -25,7 +26,7 @@ const schema = `
   CREATE INDEX IF NOT EXISTS plan_actions ON actions(id, stamp);
 `;
 
-const actionNames = ['create', 'revise', 'sign', 'publish'];
+const actionNames = ['create', 'revise', 'sign', 'publish', 'confirm'];
 
 function sortKeys(value) {
   if (Array.isArray(value)) return value.map(sortKeys);
@@ -40,8 +41,23 @@ function commandDigest(input) {
   return createHash('sha256').update(JSON.stringify(sortKeys(input))).digest('hex');
 }
 
-function brief({ id, version, edition, title, entrants, offerings, signatures }) {
-  return { id, version, edition, title, entrants, courseCount: offerings.length, signed: Object.keys(signatures).length };
+function batchSummary(plan) {
+  if (!hasCohorts(plan)) return undefined;
+  return cohortsOf(plan).map(batch => {
+    const spec = cohortSpec(batch);
+    return { id: spec.id, status: spec.status, entrants: spec.entrants ?? null,
+      minEntrants: spec.minEntrants ?? null, maxEntrants: spec.maxEntrants ?? null };
+  });
+}
+
+function brief({ id, version, edition, title, entrants, offerings, signatures, batches }) {
+  const summary = {
+    id, version, edition, title, entrants,
+    courseCount: offerings.length,
+    signed: Object.keys(signatures).length
+  };
+  if (hasCohorts({ batches })) summary.batchCount = batches.length;
+  return summary;
 }
 
 export class Store {
@@ -99,6 +115,7 @@ export class Store {
   overview(id) {
     const plan = this.plan(id);
     const audit = auditCandidate(plan, this.portfolio(), this.catalog);
+    const batches = batchSummary(plan);
     return {
       ...brief(plan),
       degreePassed: audit.degree.passed,
@@ -107,6 +124,9 @@ export class Store {
       practiceCredits: audit.degree.practiceCredits,
       degreeIssues: audit.degree.evidence.length,
       capacityIssues: audit.capacity.overbooked.length,
+      ...(audit.degree.cohorts ? { cohortIssues: audit.degree.cohorts
+        .filter(cohort => !cohort.passed).map(cohort => cohort.id) } : {}),
+      ...(batches ? { batches } : {}),
       signatures: relevantSignatures(plan.signatures, audit.fingerprint)
     };
   }
@@ -115,7 +135,11 @@ export class Store {
     const plan = this.plan(id);
     const degree = degreeAudit(plan, this.catalog);
     return {
-      version: plan.version, plan: { title: plan.title, entrants: plan.entrants, offerings: plan.offerings },
+      version: plan.version,
+      plan: {
+        title: plan.title, entrants: plan.entrants, offerings: plan.offerings,
+        ...(hasCohorts(plan) ? { batches: plan.batches } : {})
+      },
       catalog: this.catalog.inDependencyOrder().map(course => ({ id: course.id, title: course.title })),
       ...degree
     };
@@ -124,8 +148,14 @@ export class Store {
   allocation(id) {
     const plan = this.plan(id);
     const audit = auditCandidate(plan, this.portfolio(), this.catalog);
-    return { version: plan.version, ...audit.capacity, changes: audit.changes,
-      compared: audit.comparableEditions };
+    return {
+      version: plan.version, ...audit.capacity, changes: audit.changes,
+      compared: audit.comparableEditions,
+      ...(audit.degree.cohorts ? { cohorts: audit.degree.cohorts.map(cohort => ({
+        id: cohort.id, status: cohort.status, offset: cohort.offset,
+        entrants: cohort.entrants, minEntrants: cohort.minEntrants, maxEntrants: cohort.maxEntrants
+      })) } : {})
+    };
   }
 
   history(id) {
@@ -133,7 +163,9 @@ export class Store {
     return this.db.prepare('SELECT edition,snapshot FROM editions WHERE id=? ORDER BY edition DESC').all(id)
       .map(row => {
         const { plan, stamp, audit } = JSON.parse(row.snapshot);
+        const batches = batchSummary(plan);
         return { edition: row.edition, title: plan.title, entrants: plan.entrants, stamp,
+          ...(batches ? { batches } : {}),
           foundationCredits: audit.degree.foundationCredits, practiceCredits: audit.degree.practiceCredits };
       });
   }
@@ -208,9 +240,10 @@ export class Store {
 
   apply(plan, input, stamp) {
     if (input.action === 'create' || input.action === 'revise') {
-      return { current: { ...normalizeProgram(input.data, this.catalog), id: input.id,
+      return { current: { ...normalizeProgram(input.data, this.catalog, plan), id: input.id,
         version: (plan?.version ?? 0) + 1, edition: plan?.edition ?? 0, signatures: {} } };
     }
+    if (input.action === 'confirm') return this.applyConfirm(plan, input, stamp);
     const audit = auditCandidate(plan, this.portfolio(), this.catalog);
     if (input.action === 'sign') {
       fields(input.data, ['key', 'note', 'fingerprint'], '签署');
@@ -233,13 +266,93 @@ export class Store {
     return { current, published };
   }
 
+  /**
+   * Spring headcount confirmation for one pending staggered cohort.
+   *
+   * A published edition already proved that running at the interval maximum
+   * fits the supply in force, so any figure inside the interval is assured to
+   * fit as well. We still recompute supply against every other effective
+   * edition before freezing the confirmed number, because other plans may have
+   * published since. Confirmation never raises demand above the signed
+   * maximum, and the resulting edition exposes the real remaining capacity to
+   * later candidates.
+   */
+  applyConfirm(plan, input, stamp) {
+    assertFact(hasCohorts(plan), 'BATCH_REQUIRED', '单批次方案无需核定错峰批次');
+    assertFact(plan.edition >= 1, 'PUBLICATION_REQUIRED', '须先发布含错峰批次的版次，再核定实到人数');
+    const snapshot = this.edition(plan.id, plan.edition);
+    const release = snapshot.plan;
+    // Any effective-supply change since the release invalidates the signing
+    // basis: confirmation must wait for a fresh review and publication.
+    const live = this.portfolio();
+    conflict(supplyFingerprint(plan.id, live)
+      === supplyFingerprint(plan.id, snapshot.audit.comparableEditions
+        .map(item => ({ id: item.program, edition: item.edition }))),
+    'SIGNATURE_REQUIRED', '生效供给已变动，须重新签署发布后再核定实到人数');
+    const signature = value => JSON.stringify([value.title, value.offerings,
+      value.batches.map(batch => [batch.id, batch.status, batch.entrants,
+        batch.minEntrants, batch.maxEntrants, batch.offerings ?? null, batch.offset ?? 0])]);
+    conflict(signature(plan) === signature(release), 'STALE_PUBLICATION',
+      '存在尚未发布的修改，请先发布后再核定实到人数');
+    fields(input.data, ['batch', 'entrants', 'note'], '实到核定');
+    identifier(input.data.batch, '批次标识');
+    const entrants = number(input.data.entrants, '实到人数', 1, 240);
+    const note = label(input.data.note, '核定说明', 160);
+    const target = plan.batches.find(batch => batch.id === input.data.batch);
+    assertFact(target, 'NOT_FOUND', '批次不存在', { batch: input.data.batch });
+    const spec = cohortSpec(target);
+    // A cohort can be confirmed once even if a draft already recorded its
+    // headcount; any other status means there is nothing left to confirm.
+    const released = release.batches.find(batch => batch.id === target.id);
+    assertFact(released && cohortSpec(released).status === 'pending',
+      'BATCH_STATUS', '仅待核定批次可以核定实到人数',
+      { batch: target.id, status: released ? cohortSpec(released).status : spec.status });
+    assertFact(entrants >= spec.minEntrants && entrants <= spec.maxEntrants, 'BATCH_RANGE',
+      '实到人数须落在已批准的保底与拟招上限之内',
+      { batch: target.id, minimum: spec.minEntrants, maximum: spec.maxEntrants });
+
+    const batches = plan.batches.map(batch => batch.id !== target.id ? batch : {
+      ...batch, status: 'confirmed', entrants,
+      minEntrants: spec.minEntrants, maxEntrants: spec.maxEntrants
+    });
+    const confirmed = { ...plan, batches, entrants: planEntrants({ batches }) };
+    const audit = auditCandidate(confirmed, this.portfolio(), this.catalog);
+
+    conflict(audit.degree.passed, 'AUDIT_FAILED', '核定后的批次培养条件须全部满足',
+      { degree: audit.degree.evidence });
+    conflict(audit.capacity.passed, 'CAPACITY', '核定后的资源需求超出可用上限',
+      { overbooked: audit.capacity.overbooked });
+
+    const edition = Math.max(plan.edition, 0) + 1;
+    const current = { ...confirmed, version: plan.version + 1, edition, signatures: {} };
+    const frozen = { ...confirmed, edition, signatures: plan.signatures };
+    const published = {
+      plan: frozen, audit, note, stamp,
+      confirmation: { batch: target.id, entrants, minimum: spec.minEntrants,
+        maximum: spec.maxEntrants, note }
+    };
+    return { current, published };
+  }
+
   review(id) {
     const plan = this.plan(id);
     const { fingerprint, degree, capacity } = auditCandidate(plan, this.portfolio(), this.catalog);
+    const batches = batchSummary(plan);
+    const release = plan.edition >= 1 ? this.edition(plan.id, plan.edition) : undefined;
+    const released = new Map((release?.plan.batches ?? []).map(batch => [batch.id, batch]));
     return {
-      version: plan.version, fingerprint,
+      version: plan.version, edition: plan.edition, fingerprint,
       degree: { passed: degree.passed, evidence: degree.evidence },
       capacity: { passed: capacity.passed, evidence: capacity.overbooked },
+      ...(batches ? {
+        batches: batches.map(batch => ({
+          ...batch,
+          // Only a cohort frozen as pending in the latest released edition can
+          // still be confirmed in spring.
+          confirmable: batch.status === 'pending'
+            && cohortSpec(released.get(batch.id) ?? {}).status === 'pending'
+        }))
+      } : {}),
       signatures: relevantSignatures(plan.signatures, fingerprint)
     };
   }

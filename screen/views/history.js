@@ -7,9 +7,17 @@ function renderEdition(snapshot) {
     el('p', note + ' · ' + stamp, 'muted'),
     listing([
       '招生 ' + plan.entrants + ' 人',
+      ...(plan.batches ?? []).map(batch => batch.status === 'pending'
+        ? '批次 ' + batch.id + ' · 待核定 ' + batch.minEntrants + '–' + batch.maxEntrants + ' 人'
+        : '批次 ' + batch.id + ' · 已定 ' + batch.entrants + ' 人'),
       '基础 ' + audit.degree.foundationCredits + ' 学分',
       ...Object.values(plan.signatures).map(signature => signature.note),
-      ...plan.offerings.map(row => row.course + ' · 第 ' + row.term + ' 学期')
+      ...plan.offerings.map(row => row.course + ' · 第 ' + row.term + ' 学期'),
+      ...(snapshot.confirmation ? ['实到核定 ' + snapshot.confirmation.batch + ' · '
+        + snapshot.confirmation.entrants + ' 人 · ' + snapshot.confirmation.note] : []),
+      ...(snapshot.plan.batches ?? []).filter(batch => batch.entrants !== undefined
+        && batch.minEntrants !== undefined).map(batch => '核定 ' + batch.id + ' · 实到 '
+        + batch.entrants + ' 人（区间 ' + batch.minEntrants + '–' + batch.maxEntrants + '）')
     ]));
   return pane;
 }
@@ -20,7 +28,15 @@ function renderCompare(delta) {
     listing([
       '招生 ' + delta.entrants.before + ' → ' + delta.entrants.after + ' 人',
       '基础学分 ' + delta.foundation.before + ' → ' + delta.foundation.after,
-      ...delta.offerings.map(row => row.course + ' · ' + (row.before ?? '未安排') + ' → ' + (row.after ?? '未安排'))
+      ...delta.offerings.map(row => row.course + ' · ' + (row.before ?? '未安排') + ' → ' + (row.after ?? '未安排')),
+      ...(delta.cohorts ? delta.cohorts.after.map((cohort, index) => {
+        const prior = delta.cohorts.before[index];
+        const was = prior ? (prior.status === 'pending'
+          ? prior.minEntrants + '–' + prior.maxEntrants : String(prior.entrants)) : '无';
+        const now = cohort.status === 'pending'
+          ? cohort.minEntrants + '–' + cohort.maxEntrants : String(cohort.entrants);
+        return '批次 ' + cohort.id + ' · ' + was + ' → ' + now + ' 人';
+      }) : [])
     ]));
   if (delta.resources.length) {
     panel.append(el('h3', '资源使用差异'), listing(delta.resources.map(row =>
